@@ -1,0 +1,109 @@
+nginx 1.30.8: do not busy-loop a worker when send_chain() sends nothing.
+
+ngx_http_write_filter() and ngx_chain_writer() re-posted the write event
+whenever output remained and c->write->ready was still set.  That is wrong
+when c->send_chain() returns without sending anything while the event still
+looks ready, notably SSL_write() returning SSL_ERROR_WANT_READ.  The worker
+then spins at 100% CPU.  The fix requires that c->send_chain() advanced
+c->sent before re-posting.
+
+This is the only code change in nginx 1.30.8.  That release's changelog
+lists it as a bugfix ("nginx might hog CPU if SSL connections to backends
+were used") and also announces CVE-2026-132779 ("when using the
+ssl_early_data directive a client might cause excessive CPU usage").  No
+other source change is present in 1.30.8, so this is the fix that release
+shipped.
+
+Backport of upstream commits 98cf776e3 and 32c395721, applied with no
+functional changes (only hunk offsets differ against the patched 1.27.1
+base):
+https://github.com/nginx/nginx/commit/98cf776e3c035b1819744861fda97841e285960c
+https://github.com/nginx/nginx/commit/32c3957216a69e7d047f9bfb790ef5b00b6d4984
+
+Reachability in ingress-nginx: default.  Responses and SSL upstreams both
+go through these send paths.
+
+Compatibility: src/http/ngx_http_write_filter_module.c and
+src/core/ngx_output_chain.c only.  No public header, struct, or directive
+change.
+
+diff --git a/src/http/ngx_http_write_filter_module.c b/src/http/ngx_http_write_filter_module.c
+index 9188ee9..a16c04a 100644
+--- a/src/http/ngx_http_write_filter_module.c
++++ b/src/http/ngx_http_write_filter_module.c
+@@ -47,7 +47,7 @@ ngx_module_t  ngx_http_write_filter_module = {
+ ngx_int_t
+ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+ {
+-    off_t                      size, sent, nsent, limit;
++    off_t                      size, sent, psent, nsent, limit;
+     ngx_uint_t                 last, flush, sync;
+     ngx_msec_t                 delay;
+     ngx_chain_t               *cl, *ln, **ll, *chain;
+@@ -308,13 +308,14 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+ 
+     if (r->limit_rate) {
+ 
++        psent = sent;
+         nsent = c->sent;
+ 
+         if (r->limit_rate_after) {
+ 
+-            sent -= r->limit_rate_after;
+-            if (sent < 0) {
+-                sent = 0;
++            psent -= r->limit_rate_after;
++            if (psent < 0) {
++                psent = 0;
+             }
+ 
+             nsent -= r->limit_rate_after;
+@@ -323,7 +324,7 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+             }
+         }
+ 
+-        delay = (ngx_msec_t) ((nsent - sent) * 1000 / r->limit_rate);
++        delay = (ngx_msec_t) ((nsent - psent) * 1000 / r->limit_rate);
+ 
+         if (delay > 0) {
+             c->write->delayed = 1;
+@@ -331,7 +332,7 @@ ngx_http_write_filter(ngx_http_request_t *r, ngx_chain_t *in)
+         }
+     }
+ 
+-    if (chain && c->write->ready && !c->write->delayed) {
++    if (chain && c->write->ready && !c->write->delayed && sent != c->sent) {
+         ngx_post_event(c->write, &ngx_posted_next_events);
+     }
+ 
+diff --git a/src/core/ngx_output_chain.c b/src/core/ngx_output_chain.c
+index a46209c..2a425ff 100644
+--- a/src/core/ngx_output_chain.c
++++ b/src/core/ngx_output_chain.c
+@@ -660,7 +660,7 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+ {
+     ngx_chain_writer_ctx_t *ctx = data;
+ 
+-    off_t              size;
++    off_t              size, sent;
+     ngx_chain_t       *cl, *ln, *chain;
+     ngx_connection_t  *c;
+ 
+@@ -777,6 +777,8 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+         return NGX_OK;
+     }
+ 
++    sent = c->sent;
++
+     chain = c->send_chain(c, ctx->out, ctx->limit);
+ 
+     ngx_log_debug1(NGX_LOG_DEBUG_CORE, c->log, 0,
+@@ -786,7 +788,7 @@ ngx_chain_writer(void *data, ngx_chain_t *in)
+         return NGX_ERROR;
+     }
+ 
+-    if (chain && c->write->ready) {
++    if (chain && c->write->ready && c->sent != sent) {
+         ngx_post_event(c->write, &ngx_posted_next_events);
+     }
+ 
